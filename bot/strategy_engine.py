@@ -220,6 +220,15 @@ PROVISIONAL_SIZE = 0.5
 # size until it recovers. Full pauses were worse: they miss the rebound.
 SAFETY_NET_DRAWDOWN = 0.10
 SAFETY_NET_SIZE = 0.5
+# Owner rule 2026-11-30: "all money needs to be working". Positions are full
+# size (no half size for provisional champions or rough patches; that state is
+# still reported), 1% cash reserve, and cash the strategy is not using is parked
+# in PARK_SYMBOL (an S&P 500 fund outside the trading universe). Backtest
+# 2021-now (momentum_volume): half size 11.2%/yr (worst drop 13.5%), full size
+# 19.5% (25.5%), full size + idle cash in the index ~23.7% (~29%, approx.).
+FULLY_INVESTED = True
+PARK_SYMBOL = "VOO"
+FULLY_INVESTED_RESERVE = 0.01
 
 
 def safety_net(curve) -> dict:
@@ -233,19 +242,25 @@ def safety_net(curve) -> dict:
 def autopilot_settings(champion: dict | None, provisional: bool = False,
                        net: dict | None = None) -> dict:
     from .daily_market_recorder import TRADABLE
+    park = {"park_symbol": PARK_SYMBOL, "half_size_net": False,
+            "cash_reserve": FULLY_INVESTED_RESERVE} if FULLY_INVESTED else {}
     if not champion:
-        return {"strategy": "cash", "system_id": "cash (no qualified system)"}
+        return {"strategy": "cash", "system_id": "cash (no qualified system)", **park}
     s = System.from_dict(champion)
+    if FULLY_INVESTED:
+        size = 1.0
+    else:
+        size = (min(PROVISIONAL_SIZE, SAFETY_NET_SIZE) if provisional and (net or {}).get("active")
+                else PROVISIONAL_SIZE if provisional
+                else SAFETY_NET_SIZE if (net or {}).get("active") else 1.0)
     return {"strategy": s.family, "params": dict(s.params),
             "system_id": ("PROVISIONAL " if provisional else "") + s.id,
-            "size_scale": (min(PROVISIONAL_SIZE, SAFETY_NET_SIZE)
-                           if provisional and (net or {}).get("active")
-                           else PROVISIONAL_SIZE if provisional
-                           else SAFETY_NET_SIZE if (net or {}).get("active") else 1.0),
+            "size_scale": size,
             "safety_net": net or {"drawdown": None, "active": False},
             "market_filter_ma": s.filter_ma, "initial_stop": s.stop, "trail": s.trail,
             "take_profit": s.take_profit, "max_sessions": s.max_sessions,
-            "max_positions": s.slots, "cash_reserve": s.cash_reserve, "universe": list(TRADABLE)}
+            "max_positions": s.slots, "cash_reserve": s.cash_reserve, "universe": list(TRADABLE),
+            **park}
 
 
 def _pct(x):

@@ -126,18 +126,27 @@ def test_provisional_champion_when_nothing_qualifies():
     finally:
         se.qualifies = real
     st = autopilot_settings(systems[0].to_dict(), provisional=True)
-    assert st["size_scale"] == 0.5 and st["system_id"].startswith("PROVISIONAL")
+    assert st["system_id"].startswith("PROVISIONAL")
 
 
-def test_safety_net_halves_size_in_rough_patch():
+def test_safety_net_reported_but_money_stays_fully_invested(monkeypatch):
+    """Owner rule 2026-11-30: all money working -> full size, idle cash parked."""
+    import bot.strategy_engine as se
     from bot.strategy_engine import safety_net
     d = date(2026, 1, 1)
     assert safety_net([(d, 1.0), (d, 1.2), (d, 1.1)])["active"] is False      # -8.3%
     net = safety_net([(d, 1.0), (d, 1.2), (d, 1.05)])                          # -12.5%
     assert net["active"] is True
     sysd = System("momentum", (("lookback", 63),)).to_dict()
+    st = autopilot_settings(sysd, provisional=True, net=net)
+    assert st["size_scale"] == 1.0 and st["safety_net"]["active"] is True
+    assert (st["park_symbol"], st["half_size_net"], st["cash_reserve"]) == ("VOO", False, 0.01)
+    assert autopilot_settings(None)["park_symbol"] == "VOO"                 # no system: index fund
+    from bot.daily_market_recorder import TRADABLE
+    assert "VOO" not in TRADABLE                                           # never a strategy pick
+    monkeypatch.setattr(se, "FULLY_INVESTED", False)                       # old rule still works
     assert autopilot_settings(sysd, net=net)["size_scale"] == 0.5
-    assert autopilot_settings(sysd, provisional=True, net=net)["size_scale"] == 0.5   # never stacks
+    assert autopilot_settings(sysd, provisional=True, net=net)["size_scale"] == 0.5
     assert autopilot_settings(sysd, net={"active": False})["size_scale"] == 1.0
 
 

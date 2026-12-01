@@ -61,7 +61,7 @@ class FakeBroker:
         return out
 
     def daily_bars(self, symbols, start): return {s: self.bars_.get(s, []) for s in symbols}
-    def last_price(self, s): return self.price.get(s, self.bars_[s][-1].close)
+    def last_price(self, s): return self.price[s] if s in self.price else self.bars_[s][-1].close
 
     def _order(self, **kw):
         o = NS(id=f"o{len(self.sent)}", status="new", **kw)
@@ -215,6 +215,60 @@ def test_account_safety_net_halves_entries(tmp_path):
     buys = [o for o in b.sent if o.side == "buy"]
     assert buys and rec["entries"]["account_drawdown"] == pytest.approx(0.12)
     assert all(float(o.qty) * o.limit_price < 45 for o in buys)   # ~half of a $86 slot
+
+
+PARK = Settings(park_symbol="VOO", half_size_net=False, cash_reserve=0.01)
+
+
+def voo(qty=0.5, price=400.0):
+    return NS(symbol="VOO", qty=str(qty), current_price=str(price), market_value=str(qty * price),
+              unrealized_pl="0", avg_entry_price=str(price))
+
+
+def test_idle_cash_is_parked_after_entry_window(tmp_path):
+    b = FakeBroker(equity=500, cash=300, bars_=universe_bars(), price={"VOO": 400.0})
+    rec = make_run(b, tmp_path, now=at(11, 0), settings=PARK).execute(SHA)
+    (o,) = b.sent
+    assert o.symbol == "VOO" and o.side == "buy" and o.client_order_id.endswith("-park")
+    assert 290 <= float(o.qty) * o.limit_price <= 295            # cash minus the 1% reserve
+    assert rec["park"]["parked_usd"] > 0
+
+
+def test_no_parking_in_entry_window_with_working_buys_or_when_off(tmp_path):
+    b = FakeBroker(equity=500, cash=300, bars_=universe_bars(), price={"VOO": 400.0})
+    assert make_run(b, tmp_path, now=at(11, 0)).execute(SHA)["park"]["skip"] == "off"
+    assert "window" in make_run(b, tmp_path, now=at(15, 55), settings=PARK).execute(SHA)["park"]["skip"]
+    pending = NS(id="x", symbol="AAPL", side="buy", status="new", qty="1", limit_price=100.0,
+                 client_order_id="hds-auto-x", submitted_at=at(10, 59))
+    b2 = FakeBroker(equity=500, cash=300, orders=[pending], bars_=universe_bars(),
+                    price={"VOO": 400.0})
+    rec = make_run(b2, tmp_path, now=at(11, 0), settings=PARK).execute(SHA)
+    assert "working" in rec["park"]["skip"] and not b2.sent
+
+
+def test_parked_fund_is_sold_to_pay_for_new_picks_and_never_managed(tmp_path):
+    b = FakeBroker(equity=500, cash=5, positions=[voo(1.2375, 400.0)], bars_=universe_bars(),
+                   price={"VOO": 400.0})
+    rec = make_run(b, tmp_path, settings=PARK).execute(SHA)
+    (o,) = b.sent                                               # one sell, no stop on VOO
+    assert (o.symbol, o.side, o.type) == ("VOO", "sell", "market")
+    assert o.client_order_id.endswith("-unpark")
+    assert float(o.qty) == pytest.approx(1.2375)               # 5 slots need all of it
+    assert "parked" in rec["entries"]["skip"] and rec["parked"]["symbol"] == "VOO"
+    assert all(p["symbol"] != "VOO" for p in rec["positions"])
+    # next run: sell still working -> no second sell, still no buys
+    b.sent.clear()
+    make_run(b, tmp_path, now=at(9, 50), settings=PARK).execute(SHA)
+    assert not b.sent
+
+
+def test_full_size_when_account_net_is_off(tmp_path):
+    b = FakeBroker(equity=440, cash=440, bars_=universe_bars())
+    run = make_run(b, tmp_path, settings=PARK)
+    run.journal.record_equity(500.0, 500.0)
+    run.execute(SHA)
+    buys = [o for o in b.sent if o.side == "buy"]
+    assert buys and all(float(o.qty) * o.limit_price > 80 for o in buys)
 
 
 def test_dry_run_sends_nothing(tmp_path):
