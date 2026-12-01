@@ -46,6 +46,10 @@ class System:
     # Fully invested: once the regular slots are full, leftover cash buys the
     # next-ranked stocks too (each at most one slot), up to max_total positions.
     max_total: int = 0
+    # When new picks are bought: "open" (default, as tested), "mid" (average of
+    # the day's open/high/low/close: a stand-in for buying later in the session)
+    # or "close". A position bought after the open is managed from the next day.
+    entry_at: str = "open"
 
     @property
     def id(self) -> str:
@@ -61,6 +65,8 @@ class System:
             part = f"|ptp{self.partial_tp:g}x{self.partial_frac:g}" + ("be" if self.partial_be else "")
         if self.max_total:
             part += f"|max{self.max_total}"
+        if self.entry_at != "open":
+            part += f"|at_{self.entry_at}"
         return (f"{self.family}({p})|spy{self.filter_ma}|stop{self.stop:g}|trail{self.trail:g}"
                 f"|{tp}|{self.max_sessions}s|{self.slots}slots{brake}{part}")
 
@@ -158,7 +164,9 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
                              cash - equity * system.cash_reserve)
                 if budget <= equity * 0.01:
                     break
-                px = bar_at[sym][d].open
+                eb = bar_at[sym][d]
+                px = {"open": eb.open, "close": eb.close,
+                      "mid": (eb.open + eb.high + eb.low + eb.close) / 4}[system.entry_at]
                 qty = budget / (px * (1 + cost))
                 cash -= qty * px * (1 + cost)
                 pos[sym] = {"qty": qty, "entry": px, "stop": px * (1 - system.stop),
@@ -170,6 +178,8 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
             if b is None:
                 continue
             p = pos[sym]
+            if p["day"] == d and system.entry_at != "open":
+                continue                     # bought later today: managed from tomorrow
             p["n"] += 1
             tp = p["entry"] * (1 + system.take_profit) if system.take_profit else None
             exit_px = reason = None
