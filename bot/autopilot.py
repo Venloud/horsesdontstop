@@ -71,6 +71,13 @@ class Settings:
     max_orders_per_day: int = 40        # runaway guard, not a strategy limit
     max_price_jump: float = 0.15        # live price vs last close sanity check
     universe: tuple = UNIVERSE
+    # Owner rule 2026-11-30 "all money needs to be working": cash the strategy
+    # is not using is parked in this index fund after the entry window and
+    # sold again when a new pick needs the money. "" = off. The parked holding
+    # is never managed by the strategy (no stops, no time exit).
+    park_symbol: str = ""
+    park_end: str = "15:50"
+    half_size_net: bool = True          # account >= 10% below peak -> half-size entries
 
 
 def load_settings(folder: Path = RUNTIME) -> Settings:
@@ -322,6 +329,7 @@ class Run:
         session_close = getattr(today_cal, "close", None)
         open_orders = b.open_orders()
         positions = {p.symbol: p for p in b.positions()}
+        park = positions.pop(s.park_symbol, None) if s.park_symbol else None
         bars = None
 
         # 1. journal <-> broker
@@ -377,7 +385,12 @@ class Run:
 
         # 4. entries
         self.record["entries"] = self._entries(market_open, equity, cash, positions,
-                                               open_orders, bars)
+                                               open_orders, bars, park)
+        if park is not None:
+            self.record["parked"] = {"symbol": s.park_symbol, "qty": str(park.qty),
+                                     "usd": round(float(park.market_value or 0), 2)}
+        # 5. park idle cash
+        self.record["park"] = self._park(market_open, equity, cash, open_orders)
         self.record["status"] = "ok"
         return self.record
 
@@ -578,7 +591,7 @@ class Run:
         peak = max([e["equity"] for e in self.journal.equity_series()] + [equity])
         dd = 1 - equity / peak if peak > 0 else 0.0
         info["account_drawdown"] = round(dd, 4)
-        if dd >= self.ACCOUNT_NET_DRAWDOWN and s.size_scale > 0.5:
+        if s.half_size_net and dd >= self.ACCOUNT_NET_DRAWDOWN and s.size_scale > 0.5:
             self.log("info", "safety net: account down from peak, half-size entries",
                      {"drawdown": round(dd, 4), "peak": peak})
             return replace(s, size_scale=0.5)
@@ -598,7 +611,88 @@ class Run:
                 except Exception:
                     pass
 
-    def _entries(self, market_open, equity, cash, positions, open_orders, bars):
+    def _park(self, market_open, equity, cash, open_orders) -> dict:
+        """After the entry window, put idle cash above the reserve into the
+        park fund so all money is working (owner rule 2026-11-30)."""
+        s = self.settings
+        if not s.park_symbol:
+            return {"skip": "off"}
+        local = self.now.astimezone(NY).time()
+        if not market_open or not hhmm(s.entry_end) < local <= hhmm(s.park_end):
+            return {"skip": "outside park window"}
+        if (self.folder / "PAUSE").exists():
+            return {"skip": "owner pause file present"}
+        if self.orders_today() >= s.max_orders_per_day:
+            return {"skip": "order ceiling"}
+        if any(v(o.side) == "buy" and v(o.status) in ACTIVE for o in open_orders) or \
+                any(o.symbol == s.park_symbol and v(o.status) in ACTIVE for o in open_orders):
+            return {"skip": "orders still working"}
+        spare = cash - equity * s.cash_reserve
+        if spare < max(s.min_order_usd, 10.0):
+            return {"skip": f"only ${spare:.2f} idle"}
+        try:
+            price = self.broker.last_price(s.park_symbol)
+        except Exception:
+            return {"skip": "no price"}
+        if price <= 0:
+            return {"skip": "no price"}
+        limit = round(price * (1 + s.limit_buffer), 2)
+        qty = qty_down(spare * 0.995 / limit)
+        if qty <= 0:
+            return {"skip": "too small"}
+        n = sum(1 for o in self.journal.orders_on(self.today.isoformat()) if o["purpose"] == "park")
+        cid = client_id(self.today, s.park_symbol, "park", n)
+        usd = round(float(qty) * limit, 2)
+        if not self.trade:
+            self.log("info", "dry run: would park cash", {"symbol": s.park_symbol, "usd": usd})
+            return {"parked_usd": usd, "dry_run": True}
+        try:
+            o = self.broker.buy_limit(s.park_symbol, qty, limit, cid)
+        except Exception as exc:
+            self.log("alert", "park buy failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+            return {"skip": "buy failed"}
+        self.journal.record_order(client_order_id=cid, day=self.today.isoformat(),
+                                  symbol=s.park_symbol, side="buy", kind="limit", qty=str(qty),
+                                  price=limit, purpose="park", broker_id=str(o.id),
+                                  status=v(o.status))
+        self.log("info", "idle cash parked", {"symbol": s.park_symbol, "usd": usd})
+        return {"parked_usd": usd}
+
+    def _unpark(self, need: float, park, open_orders) -> bool:
+        """Sell enough of the park fund to pay for new picks. True = a sell was
+        sent (or is still working): the buys happen on a later run once filled."""
+        s = self.settings
+        if any(o.symbol == s.park_symbol and v(o.side) == "sell" and v(o.status) in ACTIVE
+               for o in open_orders):
+            return True
+        price = float(park.current_price or 0)
+        if price <= 0 or need < s.min_order_usd:
+            return False
+        held = Decimal(str(park.qty))
+        qty = min(held, qty_down(need * 1.01 / price))
+        if float(held - qty) * price < s.min_order_usd:
+            qty = held                       # do not leave a dust remainder
+        if qty <= 0:
+            return False
+        n = sum(1 for o in self.journal.orders_on(self.today.isoformat()) if o["purpose"] == "unpark")
+        cid = client_id(self.today, s.park_symbol, "unpark", n)
+        if not self.trade:
+            self.log("info", "dry run: would unpark", {"symbol": s.park_symbol, "qty": str(qty)})
+            return False
+        try:
+            o = self.broker.sell_market(s.park_symbol, qty, cid)
+        except Exception as exc:
+            self.log("alert", "unpark sell failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+            return False
+        self.journal.record_order(client_order_id=cid, day=self.today.isoformat(),
+                                  symbol=s.park_symbol, side="sell", kind="market", qty=str(qty),
+                                  price=price, purpose="unpark", broker_id=str(o.id),
+                                  status=v(o.status))
+        self.log("info", "parked cash released for new picks",
+                 {"symbol": s.park_symbol, "usd": round(float(qty) * price, 2)})
+        return True
+
+    def _entries(self, market_open, equity, cash, positions, open_orders, bars, park=None):
         s = self.settings
         local = self.now.astimezone(NY).time()
         info = {"considered": False}
@@ -613,7 +707,8 @@ class Run:
             info["skip"] = "order ceiling"
             return info
         if s.strategy == "cash":
-            info["skip"] = "strategy engine: no qualified system, staying in cash"
+            info["skip"] = ("strategy engine: no qualified system, money stays in "
+                            + (s.park_symbol or "cash"))
             return info
         bars = bars or self._bars(s)
         spy = bars.get("SPY", [])
@@ -640,6 +735,14 @@ class Run:
             candidates = rank_candidates(bars, s.strategy, exclude, s.params)
         info.update(free_slots=max(free, 0), candidates=candidates[:10], bought=[])
         s = self._account_safety_net(s, equity, info)
+        if park is not None and free > 0 and candidates:
+            slot = slot_budget(equity=equity, cash=1e18, pending_buys=0.0, s=s)
+            spendable = cash - pending_usd - equity * s.cash_reserve
+            need = min(free, len(candidates)) * slot - spendable
+            if need >= s.min_order_usd and self.orders_today() < s.max_orders_per_day:
+                if self._unpark(need, park, open_orders):
+                    info["skip"] = "selling parked fund to pay for new picks"
+                    return info
         for sym in candidates:
             if free <= 0:
                 break

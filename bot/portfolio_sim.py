@@ -37,6 +37,15 @@ class System:
     brake_ma: int = 0
     brake_dd: float = 0.0
     brake_scale: float = 1.0
+    # Partial take-profit: sell partial_frac of the position once it is up
+    # partial_tp; the rest keeps riding the trailing stop. partial_be moves the
+    # remaining stop to the entry price after the partial sale. None = off.
+    partial_tp: float | None = None
+    partial_frac: float = 0.5
+    partial_be: bool = False
+    # Fully invested: once the regular slots are full, leftover cash buys the
+    # next-ranked stocks too (each at most one slot), up to max_total positions.
+    max_total: int = 0
 
     @property
     def id(self) -> str:
@@ -47,8 +56,13 @@ class System:
             brake += f"|brake_ma{self.brake_ma}x{self.brake_scale:g}"
         if self.brake_dd:
             brake += f"|brake_dd{self.brake_dd:g}x{self.brake_scale:g}"
+        part = ""
+        if self.partial_tp:
+            part = f"|ptp{self.partial_tp:g}x{self.partial_frac:g}" + ("be" if self.partial_be else "")
+        if self.max_total:
+            part += f"|max{self.max_total}"
         return (f"{self.family}({p})|spy{self.filter_ma}|stop{self.stop:g}|trail{self.trail:g}"
-                f"|{tp}|{self.max_sessions}s|{self.slots}slots{brake}")
+                f"|{tp}|{self.max_sessions}s|{self.slots}slots{brake}{part}")
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -68,6 +82,7 @@ class SimResult:
     system: System
     curve: list = field(default_factory=list)      # [(day, equity)]
     trades: list = field(default_factory=list)     # [(entry_day, exit_day, symbol, return, reason)]
+    cash: list = field(default_factory=list)       # cash after each day (same order as curve)
 
 
 def _spy_ok(spy, n):
@@ -130,7 +145,7 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
             continue
         d, prev = days[i], days[i - 1]
         # --- entries at today's open from yesterday's signals
-        free = system.slots - len(pos)
+        free = max(system.slots, system.max_total) - len(pos)
         if shadow is not None:
             while len(shadow_upto) < len(shadow) and shadow[len(shadow_upto)][0] < d:
                 shadow_upto.append(shadow[len(shadow_upto)])
@@ -147,7 +162,8 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
                 qty = budget / (px * (1 + cost))
                 cash -= qty * px * (1 + cost)
                 pos[sym] = {"qty": qty, "entry": px, "stop": px * (1 - system.stop),
-                            "high": px, "n": 0, "day": d}
+                            "high": px, "n": 0, "day": d, "qty0": qty, "booked": 0.0,
+                            "partial": False}
         # --- manage positions on today's bar
         for sym in list(pos):
             b = bar_at[sym].get(d)
@@ -169,10 +185,22 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
                 exit_px, reason = b.close, "time limit"
             if exit_px is not None:
                 cash += p["qty"] * exit_px * (1 - cost)
-                res.trades.append((p["day"], d, sym, exit_px / p["entry"] * (1 - cost) / (1 + cost) - 1,
-                                   reason))
+                proceeds = p["booked"] + p["qty"] * exit_px * (1 - cost)
+                res.trades.append((p["day"], d, sym,
+                                   proceeds / (p["qty0"] * p["entry"] * (1 + cost)) - 1, reason))
                 del pos[sym]
                 continue
+            if system.partial_tp and not p["partial"]:
+                ptp = p["entry"] * (1 + system.partial_tp)
+                if b.high >= ptp:
+                    fill = max(ptp, b.open)
+                    sold = p["qty"] * system.partial_frac
+                    cash += sold * fill * (1 - cost)
+                    p["booked"] += sold * fill * (1 - cost)
+                    p["qty"] -= sold
+                    p["partial"] = True
+                    if system.partial_be:
+                        p["stop"] = max(p["stop"], p["entry"])
             p["high"] = max(p["high"], b.high)
             if system.trail:
                 p["stop"] = max(p["stop"], p["high"] * (1 - system.trail))
@@ -182,6 +210,7 @@ def simulate(system: System, data: Mapping[str, Sequence], *, start=None, end=No
                 last_close[sym] = b.close
         equity = cash + sum(p["qty"] * last_close.get(s, p["entry"]) for s, p in pos.items())
         res.curve.append((d, equity))
+        res.cash.append(cash)
     return res
 
 
