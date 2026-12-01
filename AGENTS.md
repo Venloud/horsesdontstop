@@ -4,6 +4,8 @@ HorsesDontStop is a fully autonomous trading bot on Venloud's Alpaca PAPER accou
 
 Do not add restrictions that prevent realistic testing. Safety measures protect against genuine failures (wrong account or live endpoint, leaked credentials, runaway/duplicate orders, unprotected positions, broken data, crashes), not against the bot doing its job. Goal: full autonomy, realistic testing, profitable portfolio growth. Target: beat ~2x a high-yield savings rate (8-9%/yr) and SPY buy-and-hold.
 
+**All money working (owner rule 2026-11-30):** no idle cash. Entries are full size (no half-size for provisional champions or rough patches), cash reserve 1%, and cash the strategy is not using is parked in VOO and sold when new picks need it (`strategy_engine.FULLY_INVESTED`, `autopilot._park/_unpark`). Do not reintroduce sizing that leaves cash idle without the owner's approval.
+
 
 ## ECC task guidance (Vandam integration)
 
