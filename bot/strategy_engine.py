@@ -229,6 +229,12 @@ SAFETY_NET_SIZE = 0.5
 FULLY_INVESTED = True
 PARK_SYMBOL = "VOO"
 FULLY_INVESTED_RESERVE = 0.01
+# Owner 2026-12-04: "way too safe ... barely any trade in a whole week". Live
+# entries ignore the SPY trend filter (0 = off) whatever the champion's filter.
+# Evidence (backtests, 2026-12): same champion without the filter ~22%/yr vs 24%
+# over 6y (worst drop 25% vs 21%), last 2y 21.5% vs 11.7%; the top
+# out-of-sample system is the spy0 variant (+30.5%, worst drop 16%).
+LIVE_MARKET_FILTER_OFF = True
 
 
 def safety_net(curve) -> dict:
@@ -257,7 +263,7 @@ def autopilot_settings(champion: dict | None, provisional: bool = False,
             "system_id": ("PROVISIONAL " if provisional else "") + s.id,
             "size_scale": size,
             "safety_net": net or {"drawdown": None, "active": False},
-            "market_filter_ma": s.filter_ma, "initial_stop": s.stop, "trail": s.trail,
+            "market_filter_ma": 0 if LIVE_MARKET_FILTER_OFF else s.filter_ma, "initial_stop": s.stop, "trail": s.trail,
             "take_profit": s.take_profit, "max_sessions": s.max_sessions,
             "max_positions": s.slots, "cash_reserve": s.cash_reserve, "universe": list(TRADABLE),
             **park}
