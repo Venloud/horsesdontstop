@@ -238,3 +238,55 @@ def test_live_settings_ignore_spy_filter_owner_2026_12_04():
     from bot import strategy_engine as se
     champ = se.System("momentum_volume", (("lookback", 21), ("rel_volume", 1.15)), filter_ma=50).to_dict()
     assert se.autopilot_settings(champ)["market_filter_ma"] == 0
+
+
+def test_mutations_step_beyond_the_grid_one_change_at_a_time():
+    from bot import strategy_engine as se
+    s = System("momentum_volume", (("lookback", 21), ("rel_volume", 1.15)), filter_ma=50, slots=5,
+               stop=0.03, trail=0.05, take_profit=0.06, max_sessions=5)
+    ms = se.mutations(s)
+    assert ms and all(m.id != s.id for m in ms)
+    assert any(dict(m.params)["lookback"] not in (21,) for m in ms)
+    assert any(m.max_sessions == 10 for m in ms) and any(m.filter_ma == 20 for m in ms)
+    assert any(m.take_profit is None for m in ms)
+    changed = lambda m: sum(getattr(m, f) != getattr(s, f) for f in
+                            ("params", "filter_ma", "stop", "trail", "take_profit", "max_sessions", "slots"))
+    assert all(changed(m) == 1 for m in ms)
+
+
+def test_evolve_seeds_from_best_unseen_data_and_carries_explored():
+    from bot import strategy_engine as se
+    base = [System("momentum", (("lookback", 63),), filter_ma=0, slots=2)]
+    good = System("breakout", (("lookback", 55),), filter_ma=0, slots=5)
+    rows = [{"approved": True, "system": good.to_dict(), "out_of_sample": {"cagr": 0.3, "max_drawdown": 0.1}},
+            {"approved": False, "system": base[0].to_dict(), "out_of_sample": {"cagr": 0.5, "max_drawdown": 0.1}}]
+    kept = System("breakout", (("lookback", 70),), filter_ma=0, slots=5)
+    extra = se.evolve_systems(base, rows, [kept.to_dict()])
+    ids = {x.id for x in extra}
+    assert kept.id in ids and any(x.family == "breakout" and x.id != kept.id for x in extra)
+    assert not any(x.family == "momentum" for x in extra)       # unapproved rows are not seeds
+
+
+def test_champion_below_goal_is_replaced_after_min_hold():
+    from bot import strategy_engine as se
+    data = data_two()
+    a = System("momentum", (("lookback", 63),), filter_ma=0, slots=2)
+    b = System("momentum", (("lookback", 126),), filter_ma=0, slots=2)
+    real = se.qualifies
+    se.qualifies = lambda w: True
+    try:
+        start = data["SPY"][-30].day
+        state = {"champion": a.to_dict(), "provisional": False, "since": start.isoformat()}
+        new, d = choose_champion(state, [a, b], data, oos_rank={a.id: 0.5, b.id: 1.0},
+                                 goal_ok={a.id: False, b.id: True})
+        assert d["meets_goal"] is False and new["champion"]["id"] == b.id
+        # meets the goal but a rival is 1.5x better on unseen data -> switch too
+        new2, d2 = choose_champion(state, [a, b], data, oos_rank={a.id: 0.5, b.id: 0.9},
+                                   goal_ok={a.id: True, b.id: True})
+        assert d2["challenger"] == b.id and new2["champion"]["id"] == b.id
+        # rival only a bit better -> keep (no churn)
+        _, d3 = choose_champion(state, [a, b], data, oos_rank={a.id: 0.8, b.id: 0.9},
+                                goal_ok={a.id: True, b.id: True})
+        assert d3["action"] == "keep" or d3.get("working") is False
+    finally:
+        se.qualifies = real
