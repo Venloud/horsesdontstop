@@ -49,6 +49,12 @@ FIELDS = ("day", "open", "high", "low", "close", "volume")
 
 
 def default_folder() -> Path:
+    """Daily history folder. HDS_MARKET_HISTORY points research and backtests at another copy, such as
+    the local market-data store export (homebeacon\tools\market-data\data\hds-history: SIP bars since
+    2016, adjusted for splits and dividends). Unset, it is the recorder's own IEX folder."""
+    override = os.environ.get("HDS_MARKET_HISTORY")
+    if override:
+        return Path(override)
     return Path(os.environ.get("LOCALAPPDATA", ".")) / "horsesdontstop" / "market-history"
 
 
