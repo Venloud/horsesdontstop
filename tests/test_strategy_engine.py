@@ -232,3 +232,9 @@ def test_current_signals_and_insider_universe():
     t = trimmed(bars, [bars[100].day])
     assert t[0].day == bars[90].day and len(t) == 140 + 10
     assert liquid(bars) and not liquid(walk(300, base=2.0))
+
+
+def test_live_settings_ignore_spy_filter_owner_2026_12_04():
+    from bot import strategy_engine as se
+    champ = se.System("momentum_volume", (("lookback", 21), ("rel_volume", 1.15)), filter_ma=50).to_dict()
+    assert se.autopilot_settings(champ)["market_filter_ma"] == 0
