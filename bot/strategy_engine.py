@@ -88,6 +88,111 @@ def benchmark() -> System:
                   stop=0.99, trail=0.0, take_profit=None, max_sessions=100_000, cash_reserve=0.0)
 
 
+# Owner 2026-12-05: "8% is a minimum target, not the get there and stop
+# target ... 100%+ i'll happily take", "improving the way the bot actually
+# trades ... better results than SPY". The live champion must beat both 8%/yr
+# and SPY on unseen data (out-of-sample), the search evolves every night, and
+# a clearly better system replaces the champion after its minimum hold.
+GOAL_MIN_CAGR = 0.08
+SWITCH_IF_BETTER = 1.5      # challenger's unseen-data score vs the champion's
+EVOLVE_SEEDS = 12           # best systems whose mutations are tested each night
+EVOLVE_MAX_NEW = 160        # cap on new mutations per night (runtime)
+EVOLVE_KEEP = 60            # explored systems carried to the next night
+NEIGHBOUR_SHARE = 0.6       # nearby settings that must also be profitable unseen
+FILTER_STEPS = (0, 20, 50, 100, 200)
+
+
+def _num_params(params, f):
+    out = []
+    for i, (k, v) in enumerate(params):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        nv = max(1, round(v * f)) if isinstance(v, int) else round(v * f, 3)
+        if nv != v:
+            out.append(tuple(params[:i]) + ((k, nv),) + tuple(params[i + 1:]))
+    return out
+
+
+def nearby(s: System) -> list[System]:
+    """Same system with slightly different numbers (robustness gate)."""
+    out = []
+    for f in (0.8, 1.25):
+        out.append(replace(s, stop=round(s.stop * f, 4)))
+        if s.trail:
+            out.append(replace(s, trail=round(s.trail * f, 4)))
+        out += [replace(s, params=p) for p in _num_params(s.params, f)]
+    return [m for m in out if m.id != s.id]
+
+
+def mutations(s: System) -> list[System]:
+    """One change at a time, values between and beyond the base grid."""
+    out = nearby(s)
+    for f in (0.8, 1.25):
+        if s.take_profit:
+            out.append(replace(s, take_profit=round(s.take_profit * f, 4)))
+    out.append(replace(s, take_profit=None if s.take_profit else 0.06))
+    out += [replace(s, max_sessions=m) for m in {max(2, s.max_sessions // 2), s.max_sessions * 2}]
+    out += [replace(s, slots=n) for n in (s.slots - 2, s.slots + 3) if 1 <= n <= 20 and s.family != "ma_trend"]
+    if s.filter_ma in FILTER_STEPS:
+        i = FILTER_STEPS.index(s.filter_ma)
+        out += [replace(s, filter_ma=FILTER_STEPS[j]) for j in (i - 1, i + 1) if 0 <= j < len(FILTER_STEPS)]
+    for f in (0.67, 1.5):
+        out += [replace(s, params=p) for p in _num_params(s.params, f)]
+    seen, uniq = {s.id}, []
+    for m in out:
+        if m.id not in seen and m.stop > 0:
+            seen.add(m.id)
+            uniq.append(m)
+    return uniq
+
+
+def oos_score(row: dict) -> float:
+    o = row["out_of_sample"]
+    return o.get("cagr", -1) / max(o.get("max_drawdown", 1), 0.05)
+
+
+def evolve_systems(base: list[System], previous_rows: list[dict], explored: list[dict]) -> list[System]:
+    """Tonight's extra systems: last night's explored ones plus mutations of the
+    best approved systems (ranked on unseen data)."""
+    have = {s.id for s in base}
+    extra, out = [System.from_dict(d) for d in explored], []
+    for sysm in extra:
+        if sysm.id not in have:
+            have.add(sysm.id)
+            out.append(sysm)
+    best = sorted((r for r in previous_rows if r.get("approved")), key=oos_score, reverse=True)[:EVOLVE_SEEDS]
+    new = 0
+    for r in best:
+        for m in mutations(System.from_dict(r["system"])):
+            if new >= EVOLVE_MAX_NEW:
+                break
+            if m.id not in have:
+                have.add(m.id)
+                out.append(m)
+                new += 1
+    return out
+
+
+def neighbour_check(rows: list[dict], data_for, insider_events=None, goal: float = GOAL_MIN_CAGR) -> None:
+    """For approved systems good enough to trade, require that most nearby
+    settings also make money on unseen data, so one lucky setting is not trusted."""
+    caches = {}
+    for r in rows:
+        if not r["approved"] or r["out_of_sample"].get("cagr", -1) < goal:
+            continue
+        s = System.from_dict(r["system"])
+        ns = nearby(s)
+        ok = 0
+        for n in ns:
+            d = data_for(n)
+            m = metrics(simulate(n, d, start=OOS_START, insider_events=insider_events,
+                                 cache=caches.setdefault(id(d), {})), d["SPY"])
+            ok += m.get("cagr", -1) > 0
+        r["checks"]["neighbours"] = bool(ns) and ok / len(ns) >= NEIGHBOUR_SHARE
+        r["neighbours_ok"] = f"{ok}/{len(ns)}"
+        r["approved"] = all(r["checks"].values())
+
+
 def _trades_sum_without_best(trades, k=10):
     rets = sorted((t[3] for t in trades), reverse=True)
     return sum(rets[k:])
@@ -152,7 +257,8 @@ def qualifies(w) -> bool:
 
 
 def choose_champion(state: dict, approved: list[System], data_for, insider_events=None,
-                    today: date | None = None, oos_rank: dict | None = None) -> tuple[dict, dict]:
+                    today: date | None = None, oos_rank: dict | None = None,
+                    goal_ok: dict | None = None) -> tuple[dict, dict]:
     """Returns (new_state, decision). Decisions use full-history simulations
     ending at the latest recorded session."""
     if isinstance(data_for, dict):
@@ -182,23 +288,44 @@ def choose_champion(state: dict, approved: list[System], data_for, insider_event
                 dd = max(dd, 1 - e / peak)
             w = windows[champ_id]
             working = dd <= DEMOTE_DRAWDOWN and (w["return"] >= 0 or qualifies(w))
-            decision.update(drawdown_since_promotion=dd, working=working)
-            if held < MIN_HOLD_SESSIONS or working:
+            meets_goal = goal_ok is None or goal_ok.get(champ_id, False)
+            challenger = None
+            if oos_rank and goal_ok is not None:
+                rivals = [x for x in approved if x.id != champ_id and goal_ok.get(x.id) and x.id in oos_rank]
+                if rivals:
+                    best = max(rivals, key=lambda x: oos_rank[x.id])
+                    if oos_rank[best.id] >= SWITCH_IF_BETTER * max(oos_rank.get(champ_id, 0.0), 0.0) \
+                            and oos_rank[best.id] > 0:
+                        challenger = best
+            decision.update(drawdown_since_promotion=dd, working=working, meets_goal=meets_goal,
+                            challenger=challenger.id if challenger else None)
+            if held < MIN_HOLD_SESSIONS or (working and meets_goal and challenger is None):
                 decision["action"] = "keep"
                 return state, decision
-            why = f"not working after {held} sessions (drawdown since promotion {dd:.1%}, window {w['return']:+.1%})"
+            if not working:
+                why = (f"not working after {held} sessions (drawdown since promotion {dd:.1%}, "
+                       f"window {w['return']:+.1%})")
+            elif not meets_goal:
+                why = f"below the goal on unseen data (needs 8%+/yr and better than SPY) after {held} sessions"
+            else:
+                why = f"clearly better system on unseen data ({challenger.id})"
         else:
             why = "champion no longer passes research"
     else:
         why = "no champion"
-    pool = [s for s in approved if s.id != champ_id and qualifies(windows[s.id])]
-    pool.sort(key=lambda s: -(windows[s.id]["return"] / max(windows[s.id]["drawdown"], 0.02)))
+    pool = [s for s in approved if s.id != champ_id and qualifies(windows[s.id])
+            and (goal_ok is None or goal_ok.get(s.id))]
+    if oos_rank and goal_ok is not None:      # judge on unseen data, not the recent hot streak
+        pool.sort(key=lambda s: -oos_rank.get(s.id, -99))
+    else:
+        pool.sort(key=lambda s: -(windows[s.id]["return"] / max(windows[s.id]["drawdown"], 0.02)))
     new = pool[0] if pool else None
     provisional = False
     if new is None and oos_rank:
         # Nothing qualifies on the recent window: keep testing with the approved
         # system that did best on unseen data, at reduced size (see autopilot_settings).
-        ranked = [s for s in approved if s.id in oos_rank]
+        ranked = [s for s in approved if s.id in oos_rank and (goal_ok is None or goal_ok.get(s.id))] \
+            or [s for s in approved if s.id in oos_rank]
         if ranked:
             new, provisional = max(ranked, key=lambda s: oos_rank[s.id]), True
             if state.get("provisional") and new.id == champ_id:
@@ -283,7 +410,10 @@ def report_md(rows, decision, state, bench, live) -> str:
              f"(decision: {decision.get('action')}; {decision.get('why', '')})", "",
              f"**Benchmark, buy and hold SPY:** in-sample CAGR {_pct(bench['in_sample'].get('cagr'))}, "
              f"out-of-sample {_pct(bench['out_of_sample'].get('cagr'))}, max drawdown "
-             f"{bench['in_sample'].get('max_drawdown', 0):.0%}.", ""]
+             f"{bench['in_sample'].get('max_drawdown', 0):.0%}.", "",
+             f"**Goal for the champion (owner 2026-12-05):** out-of-sample CAGR at least "
+             f"{_pct(max(GOAL_MIN_CAGR, bench['out_of_sample'].get('cagr', 0) or 0))} "
+             f"(8%/yr minimum and better than SPY), most nearby settings also profitable; higher is better.", ""]
     if live:
         lines += [f"**Live autopilot trades:** {live['trades']} closed, win rate {live['win_rate']:.0%}, "
                   f"total P/L ${live['pnl']:+.2f}.", ""]
@@ -338,16 +468,33 @@ def run(folder: Path = RUNTIME, log=print) -> dict:
     data_for = lambda s: ins_data if (s.family == "insider" and ins_data) else data
     log(f"research on {len(data)} symbols (+{len(ins_data) - len(data) if ins_data else 0} "
         f"insider-bought) through {data['SPY'][-1].day}")
-    rows = research(data_for, insider, systems=candidate_systems(with_insider=bool(insider)), log=log)
-    approved = [System.from_dict(r["system"]) for r in rows if r["approved"]]
-    state_path = folder / "strategy-engine-state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    oos_rank = {r["system"]["id"]: r["out_of_sample"].get("cagr", -1) / max(
-        r["out_of_sample"].get("max_drawdown", 1), 0.05) for r in rows if r["approved"]}
-    state, decision = choose_champion(state, approved, data_for, insider, oos_rank=oos_rank)
+    base = candidate_systems(with_insider=bool(insider))
+    evo_path, prev_path = folder / "strategy-evolve.json", folder / "strategy-research.json"
+    evo = json.loads(evo_path.read_text(encoding="utf-8")) if evo_path.exists() else {}
+    prev = json.loads(prev_path.read_text(encoding="utf-8")).get("rows", []) if prev_path.exists() else []
+    extra = evolve_systems(base, prev, evo.get("explored", []))
+    if not insider:
+        extra = [x for x in extra if x.family != "insider"]
+    log(f"evolve: {len(extra)} extra systems beyond the {len(base)} base ones")
+    rows = research(data_for, insider, systems=base + extra, log=log)
     bench_sys = benchmark()
     bench = {"in_sample": metrics(simulate(bench_sys, data, end=IS_END), data["SPY"]),
              "out_of_sample": metrics(simulate(bench_sys, data, start=OOS_START), data["SPY"])}
+    goal = max(GOAL_MIN_CAGR, bench["out_of_sample"].get("cagr", 0.0))
+    neighbour_check(rows, data_for, insider, goal)
+    approved = [System.from_dict(r["system"]) for r in rows if r["approved"]]
+    state_path = folder / "strategy-engine-state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    oos_rank = {r["system"]["id"]: oos_score(r) for r in rows if r["approved"]}
+    goal_ok = {r["system"]["id"]: r["out_of_sample"].get("cagr", -1) >= goal for r in rows if r["approved"]}
+    state, decision = choose_champion(state, approved, data_for, insider, oos_rank=oos_rank, goal_ok=goal_ok)
+    base_ids = {b.id for b in base}
+    keep = sorted((r for r in rows if r["system"]["id"] not in base_ids and r["approved"]),
+                  key=oos_score, reverse=True)[:EVOLVE_KEEP]
+    evo = {"generation": int(evo.get("generation", 0)) + 1, "goal_cagr": goal,
+           "explored": [r["system"] for r in keep],
+           "best_ever": max([oos_score(r) for r in rows if r["approved"]] + [evo.get("best_ever", -99)])}
+    evo_path.write_text(json.dumps(evo, indent=1, default=str), encoding="utf-8")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "strategy-research.json").write_text(json.dumps(
         {"generated_utc": datetime.now(timezone.utc).isoformat(), "rows": rows, "benchmark": bench},
