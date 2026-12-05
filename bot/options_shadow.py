@@ -49,6 +49,8 @@ WEEK_MIN_DAYS, MAX_EXPIRY_DAYS = 5, 12
 ACCOUNT_USD = 500.0        # Venloud's planned real starting money, for "% of account"
 MIN_TRADES = 20            # champion needs at least this many trades in total
 TEST_FRACTION = 1 / 3      # newest third of the days is the check period
+MIN_PROFIT_FACTOR = 1.3
+NEIGHBOUR_SHARE = 0.6      # share of nearby settings that must also make money
 
 OCC = re.compile(r"^(?P<root>[A-Z.]+)(?P<ymd>\d{6})(?P<cp>[CP])(?P<strike>\d{8})$")
 
@@ -154,7 +156,10 @@ def score(trades: list[dict]) -> dict:
     pnl = sum(t["pnl_usd"] for t in trades)
     cost = sum(t["cost_usd"] for t in trades)
     wins = sum(1 for t in trades if t["pnl_usd"] > 0)
+    gain = sum(t["pnl_usd"] for t in trades if t["pnl_usd"] > 0)
+    loss = -sum(t["pnl_usd"] for t in trades if t["pnl_usd"] < 0)
     return {"trades": len(trades), "pnl_usd": round(pnl, 2),
+            "profit_factor": round(gain / loss, 2) if loss > 0 else (None if not gain else 99.0),
             "return_on_cost": round(pnl / cost, 4) if cost else 0.0,
             "win_rate": round(wins / len(trades), 3) if trades else None}
 
@@ -173,6 +178,27 @@ def neighbours(v: dict) -> list[dict]:
     out.append({**v, "stop_loss": None if v["stop_loss"] is not None else -0.4})
     out += [{**v, "per_day": n} for n in (v["per_day"] - 1, v["per_day"] + 1) if 1 <= n <= 5]
     return out
+
+
+def nearby(v: dict) -> list[dict]:
+    """Same rule with slightly different numbers (for the robustness gate)."""
+    out = []
+    for f in (0.8, 1.25):
+        out += [{**v, k: round(v[k] * f, 5)} for k in ("market_move", "against")]
+        out += [{**v, k: round(v[k] * f, 3)} for k in ("take_profit", "stop_loss") if v[k] is not None]
+    return out
+
+
+def robust(b: dict, opens: list[dict], paths: dict) -> bool:
+    ns = nearby(b["variant"])
+    ok = sum(1 for v in ns if score(replay(opens, v, paths))["pnl_usd"] > 0)
+    return bool(ns) and ok / len(ns) >= NEIGHBOUR_SHARE
+
+
+def passes(b: dict) -> bool:
+    pf = b["all"].get("profit_factor")
+    return (b["all"]["trades"] >= MIN_TRADES and b["train"]["pnl_usd"] > 0 and b["test"]["trades"] > 0
+            and b["test"]["pnl_usd"] > 0 and pf is not None and pf >= MIN_PROFIT_FACTOR)
 
 
 def improve(rows: list[dict], lab: dict) -> dict:
@@ -194,8 +220,7 @@ def improve(rows: list[dict], lab: dict) -> dict:
         test = [x for x in t if cut is not None and x["day"] >= cut]
         board.append({"id": key, "variant": v, "all": score(t), "train": score(train), "test": score(test)})
     board.sort(key=lambda b: (b["train"]["return_on_cost"], b["all"]["trades"]), reverse=True)
-    champ = next((b for b in board if b["all"]["trades"] >= MIN_TRADES and b["train"]["pnl_usd"] > 0
-                  and b["test"]["trades"] > 0 and b["test"]["pnl_usd"] > 0), None)
+    champ = next((b for b in board if passes(b) and robust(b, opens, paths)), None)
     return {"updated": datetime.now(timezone.utc).isoformat(), "days": len(days), "check_from": cut,
             "variants_tested": len(board), "champion": champ, "top": board[:10],
             "new_variants": len(variants) - len(base_ids), "generation": int(lab.get("generation", 0)) + 1,
@@ -213,7 +238,8 @@ def render(lab: dict) -> str:
              f"check period from: {lab.get('check_from')}.", "",
              "**Champion:** " + (f"`{c['id']}`: {c['all']['trades']} trades, ${c['all']['pnl_usd']}, "
                                  f"win {c['all']['win_rate']}, check period ${c['test']['pnl_usd']}"
-                                 if c else f"none yet (needs {MIN_TRADES}+ trades and a profit in both periods)"),
+                                 if c else f"none yet (needs {MIN_TRADES}+ trades, a profit in both periods, "
+                                           f"profit factor {MIN_PROFIT_FACTOR}+ and nearby settings profitable)"),
              "", "| Variant | trades | P/L $ | return on cost | win | check P/L $ |", "|---|---|---|---|---|---|"]
     for b in lab.get("top", []):
         lines.append(f"| `{b['id']}` | {b['all']['trades']} | {b['all']['pnl_usd']} | "

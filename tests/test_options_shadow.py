@@ -101,3 +101,14 @@ def test_search_moves_beyond_the_grid():
     ns = o.neighbours(v)
     assert any(n["market_move"] not in o.GRID["market_move"] for n in ns)
     assert any(n["per_day"] == 2 for n in ns)
+
+
+def test_lucky_single_setting_is_not_champion():
+    # only an exact take-profit of 0.25 wins; every nearby setting loses
+    rows, d0 = [], date(2026, 12, 7)
+    for i in range(30):
+        day, c = (d0 + timedelta(days=i)).isoformat(), f"LKY{i:03d}"
+        rows += [_open(day, c, 2.0, mkt=-2.5)] + _marks(c, [2.5, 0.2])
+    lab = o.improve(rows, {})
+    c = lab["champion"]
+    assert c is None or o.robust(c, [r for r in rows if r["kind"] == "open"], o._paths(rows))

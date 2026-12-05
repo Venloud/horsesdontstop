@@ -45,6 +45,8 @@ COST = 0.0002          # per side
 MIN_TRADES = 100
 TEST_FRACTION = 1 / 3
 TARGET_PER_YEAR = 8.0  # owner target: beat ~2x a savings rate (AGENTS.md)
+MIN_PROFIT_FACTOR = 1.3
+NEIGHBOUR_SHARE = 0.6  # share of nearby settings that must also make money
 REFRESH_NAME = "levels-5m.pkl"   # the lab's own copy of the 5-minute bars, refreshed nightly
 
 GRID = {"level": ["pd", "or15", "or30", "swing5", "round"],
@@ -175,12 +177,16 @@ def replay(data: dict[str, list], v: dict, cache: dict | None = None) -> list[tu
 
 def score(trades: list[tuple[str, float]]) -> dict:
     if not trades:
-        return {"trades": 0, "avg_pct": 0.0, "win_rate": None, "total_pct": 0.0, "per_year_pct": 0.0}
+        return {"trades": 0, "avg_pct": 0.0, "profit_factor": None, "win_rate": None, "total_pct": 0.0,
+                "per_year_pct": 0.0}
     r = np.array([t[1] for t in trades])
     first, last = min(t[0] for t in trades), max(t[0] for t in trades)
     years = max((datetime.fromisoformat(last) - datetime.fromisoformat(first)).days / 365.25, 0.25)
     total = float(np.prod(1 + r) - 1)
+    loss = -r[r < 0].sum()
     return {"trades": len(r), "avg_pct": round(float(r.mean()) * 100, 3),
+            "profit_factor": (round(float(r[r > 0].sum() / loss), 2) if loss > 0
+                              else (99.0 if (r > 0).any() else None)),
             "win_rate": round(float((r > 0).mean()), 3), "total_pct": round(total * 100, 1),
             "per_year_pct": round(((1 + total) ** (1 / years) - 1) * 100, 1) if total > -1 else -100.0}
 
@@ -209,6 +215,34 @@ def neighbours(v: dict) -> list[dict]:
     return out
 
 
+def nearby(v: dict) -> list[dict]:
+    """Same rule with slightly different numbers (for the robustness gate)."""
+    out = [{**v, "stop": round(v["stop"] * f, 5)} for f in (0.8, 1.25)]
+    if v["target"] is not None:
+        out += [{**v, "target": round(v["target"] * f, 3)} for f in (0.8, 1.25)]
+    out += [{**v, "until": u} for u in (_hhmm_shift(v["until"], -30), _hhmm_shift(v["until"], 30)) if u]
+    return out
+
+
+def robust(b: dict, by_id: dict, data: dict, cache: dict) -> bool:
+    """Most nearby settings must also make money, so one lucky setting is not trusted."""
+    ok = n = 0
+    for v in nearby(b["variant"]):
+        e = by_id.get(vid(v))
+        avg = e["all"]["avg_pct"] if e else score(replay(data, v, cache))["avg_pct"]
+        n += 1
+        ok += avg > 0
+    return n > 0 and ok / n >= NEIGHBOUR_SHARE
+
+
+def passes(b: dict) -> bool:
+    pf = b["all"].get("profit_factor")
+    return (b["all"]["trades"] >= MIN_TRADES and b["train"]["avg_pct"] > 0
+            and b["test"]["trades"] >= MIN_TRADES // 3
+            and b["test"]["per_year_pct"] >= TARGET_PER_YEAR and b["train"]["per_year_pct"] >= TARGET_PER_YEAR
+            and pf is not None and pf >= MIN_PROFIT_FACTOR)
+
+
 def improve(data: dict[str, list], lab: dict) -> dict:
     all_days = sorted({d for days in data.values() for d, _, _ in days})
     cut = all_days[int(len(all_days) * (1 - TEST_FRACTION))] if len(all_days) >= 3 else None
@@ -225,10 +259,8 @@ def improve(data: dict[str, list], lab: dict) -> dict:
         test = [x for x in t if cut is not None and x[0] >= cut]
         board.append({"id": key, "variant": v, "all": score(t), "train": score(train), "test": score(test)})
     board.sort(key=lambda b: (b["train"]["avg_pct"], b["train"]["trades"]), reverse=True)
-    champ = next((b for b in board if b["all"]["trades"] >= MIN_TRADES and b["train"]["avg_pct"] > 0
-                  and b["test"]["trades"] >= MIN_TRADES // 3
-                  and b["test"]["per_year_pct"] >= TARGET_PER_YEAR
-                  and b["train"]["per_year_pct"] >= TARGET_PER_YEAR), None)
+    by_id = {b["id"]: b for b in board}
+    champ = next((b for b in board if passes(b) and robust(b, by_id, data, cache)), None)
     return {"updated": datetime.now(timezone.utc).isoformat(), "symbols": sorted(data),
             "days": len(all_days), "check_from": cut, "variants_tested": len(board),
             "champion": champ, "top": board[:15], "new_variants": len(variants) - base,
@@ -248,8 +280,8 @@ def render(lab: dict) -> str:
     head = (f"`{c['id']}`: {c['all']['trades']} trades, avg {c['all']['avg_pct']}%/trade, "
             f"win {c['all']['win_rate']}, ~{c['all']['per_year_pct']}%/yr; check period avg "
             f"{c['test']['avg_pct']}% over {c['test']['trades']} trades"
-            if c else f"none: no variant made {TARGET_PER_YEAR:.0f}%+/yr after costs in both periods "
-                      f"with enough trades")
+            if c else f"none: no variant made {TARGET_PER_YEAR:.0f}%+/yr after costs in both periods with "
+                      f"enough trades, profit factor {MIN_PROFIT_FACTOR}+ and nearby settings also profitable")
     lines = [f"# Levels lab (support/resistance) {lab.get('updated', '')[:10]}", "",
              f"{', '.join(lab.get('symbols', []))}; {lab.get('days')} days; {lab.get('variants_tested')} "
              f"variants (night {lab.get('generation')}: {lab.get('new_variants')} beyond the base grid); "
