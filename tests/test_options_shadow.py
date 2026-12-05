@@ -93,3 +93,11 @@ def test_run_records_paths_and_improves_without_orders(tmp_path):
     assert len([r for r in rows if r["kind"] == "mark"]) == 6
     assert (tmp_path / o.LAB_NAME).exists() and (tmp_path / o.REPORT_NAME).exists()
     assert o._read_rows(tmp_path / o.LOG_NAME) and not any(r["kind"] == "order" for r in rows)
+
+
+def test_search_moves_beyond_the_grid():
+    v = {"market_move": 0.01, "against": 0.005, "take_profit": 0.5, "stop_loss": -0.4, "expiry": "near",
+         "per_day": 1}
+    ns = o.neighbours(v)
+    assert any(n["market_move"] not in o.GRID["market_move"] for n in ns)
+    assert any(n["per_day"] == 2 for n in ns)

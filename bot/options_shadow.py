@@ -160,13 +160,18 @@ def score(trades: list[dict]) -> dict:
 
 
 def neighbours(v: dict) -> list[dict]:
-    out = []
-    for k, vals in GRID.items():
-        if v[k] in vals:
-            i = vals.index(v[k])
-            for j in (i - 1, i + 1):
-                if 0 <= j < len(vals):
-                    out.append({**v, k: vals[j]})
+    """Mutations of a good variant, including values between and beyond the
+    base grid, so the search keeps moving as data comes in."""
+    out = [{**v, "expiry": x} for x in GRID["expiry"] if x != v["expiry"]]
+    for f in (0.8, 1.25):
+        for k in ("market_move", "against"):
+            out.append({**v, k: round(v[k] * f, 5)})
+        for k in ("take_profit", "stop_loss"):
+            if v[k] is not None:
+                out.append({**v, k: round(v[k] * f, 3)})
+    out.append({**v, "take_profit": None if v["take_profit"] is not None else 0.5})
+    out.append({**v, "stop_loss": None if v["stop_loss"] is not None else -0.4})
+    out += [{**v, "per_day": n} for n in (v["per_day"] - 1, v["per_day"] + 1) if 1 <= n <= 5]
     return out
 
 
@@ -176,8 +181,10 @@ def improve(rows: list[dict], lab: dict) -> dict:
     days = sorted({r["day"] for r in rows if r.get("kind") == "open"})
     cut = days[int(len(days) * (1 - TEST_FRACTION))] if len(days) >= 3 else None
     variants = {vid(v): v for v in (dict(zip(GRID, combo)) for combo in itertools.product(*GRID.values()))}
-    for v in lab.get("top", []):
-        for n in [v["variant"]] + neighbours(v["variant"]):
+    base_ids = set(variants)
+    seeds = [b["variant"] for b in lab.get("top", [])] + list(lab.get("explored", {}).values())
+    for v in seeds:
+        for n in [v] + neighbours(v):
             variants.setdefault(vid(n), n)
     paths, board = _paths(rows), []
     opens = [r for r in rows if r.get("kind") == "open"]
@@ -191,6 +198,9 @@ def improve(rows: list[dict], lab: dict) -> dict:
                   and b["test"]["trades"] > 0 and b["test"]["pnl_usd"] > 0), None)
     return {"updated": datetime.now(timezone.utc).isoformat(), "days": len(days), "check_from": cut,
             "variants_tested": len(board), "champion": champ, "top": board[:10],
+            "new_variants": len(variants) - len(base_ids), "generation": int(lab.get("generation", 0)) + 1,
+            "explored": {b["id"]: b["variant"] for b in board[:200] if b["id"] not in base_ids}
+                        | {b["id"]: b["variant"] for b in board[:10]},
             "history": (lab.get("history") or [])[-60:]
                        + [{"days": len(days), "champion": champ["id"] if champ else None}]}
 
@@ -198,7 +208,8 @@ def improve(rows: list[dict], lab: dict) -> dict:
 def render(lab: dict) -> str:
     c = lab.get("champion")
     lines = [f"# Options shadow lab ({lab.get('updated', '')[:10]})", "",
-             f"Days recorded: {lab.get('days')}, variants tested: {lab.get('variants_tested')}, "
+             f"Days recorded: {lab.get('days')}, variants tested: {lab.get('variants_tested')} "
+             f"(night {lab.get('generation')}: {lab.get('new_variants')} beyond the base grid), "
              f"check period from: {lab.get('check_from')}.", "",
              "**Champion:** " + (f"`{c['id']}`: {c['all']['trades']} trades, ${c['all']['pnl_usd']}, "
                                  f"win {c['all']['win_rate']}, check period ${c['test']['pnl_usd']}"
