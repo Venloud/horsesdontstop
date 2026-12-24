@@ -9,7 +9,8 @@ compatibility_date = "2026-10-16"
 workers_dev = true
 
 [triggers]
-crons = ["* * * * *"]
+# Off since 2026-12-24: the supervisor it watched is retired (was "* * * * *").
+crons = []
 
 [[d1_databases]]
 binding = "DB"
